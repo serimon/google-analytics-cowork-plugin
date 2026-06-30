@@ -1,0 +1,9 @@
+{
+  "name": "google-analytics",
+  "version": "0.2.0",
+  "description": "Query your Google Analytics 4 properties using natural language. Supports multiple properties — ask about traffic, conversions, user behavior, and more.",
+  "author": {
+    "name": "morit"
+  },
+  "keywords": ["analytics", "google-analytics", "ga4", "traffic", "metrics"]
+}
