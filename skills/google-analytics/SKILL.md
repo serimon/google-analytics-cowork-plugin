@@ -9,198 +9,176 @@ description: >
   website performance metrics — for any of the configured properties (COD, Angel Tarot,
   Past Life, Amish, Love Astro).
 metadata:
-  version: "0.2.0"
-  requires: "google-analytics-data (pip install google-analytics-data)"
+  version: "0.3.0"
 ---
 
 # Google Analytics 4 — Natural Language Query Skill
 
-## Required Setup
+## IMPORTANT: How this skill executes
 
-Before running any query, confirm these are available:
+This skill runs inside Cowork's Linux sandbox, which **cannot** reach `googleapis.com`
+and **cannot** read Windows environment variables or `C:\Users\...` paths.
 
-- **Five `GA_PROPERTY_*` env vars** — see property table below
-- **`GA_CREDENTIALS_PATH`** env var — absolute path to a Google Cloud service account JSON key file with Viewer access to all properties
-- **`google-analytics-data` Python package** — install with `pip install google-analytics-data`
+**The correct workflow is always:**
+1. Translate the user's question into the right dimensions/metrics/dates
+2. Generate a PowerShell snippet the user runs locally on their Windows machine
+3. Ask the user to paste the CSV output back
+4. Interpret the results and answer their question
 
-If any are missing, tell the user what's needed before attempting a query.
+Never attempt to run `ga_query.py` or call the GA API directly from the sandbox — it will always fail with a network or credentials error.
 
 ---
 
 ## Configured Properties
 
-Five GA4 properties are configured. Resolve which one the user means from their message context:
+Use these IDs directly — do not rely on env vars (they are not visible in the sandbox).
 
-| Env Var | Aliases / keywords to match |
-|---------|----------------------------|
-| `GA_PROPERTY_COD` | "cod", "COD" |
-| `GA_PROPERTY_ANGELTAROT` | "angel tarot", "tarot", "angel" |
-| `GA_PROPERTY_PASTLIFE` | "past life", "past lives", "pastlife" |
-| `GA_PROPERTY_AMISH` | "amish", "AMISH" |
-| `GA_PROPERTY_LOVEASTRO` | "love astro", "love astrology", "astrology", "astro" |
+| Property | ID | Aliases |
+|----------|----|---------|
+| COD | `387196238` | "cod", "call of destiny" |
+| Angel Tarot | `348415257` | "angel tarot", "tarot", "angel" |
+| Past Life | `516288649` | "past life", "past lives" |
+| Amish | `437374323` | "amish" |
+| Love Astro | `466648345` | "love astro", "love astrology", "astrology" |
 
-**If the user doesn't specify a property**, ask which one they mean before running the query. List the five options clearly.
-
-**If the user asks for a cross-property comparison**, run the query once per relevant property and present results side-by-side.
-
-To get the numeric property ID at runtime, read the env var value:
-- Windows (PowerShell): `$env:GA_PROPERTY_COD`
-- Mac/Linux: `$env:GA_PROPERTY_COD` or `echo $GA_PROPERTY_COD`
-
-Pass the resolved numeric value as `--property-id` when running the script.
+If the user doesn't specify a property, ask which one before proceeding.
 
 ---
 
-## Translating Natural Language to API Parameters
+## Step 1 — Translate the request
 
-Map what the user says to GA4 dimensions and metrics. Consult `references/dimensions-metrics.md` for the full reference. Common mappings:
+Map natural language to GA4 parameters. See `references/dimensions-metrics.md` for the full list.
 
 | User says | Dimensions | Metrics |
 |-----------|------------|---------|
-| "top pages" | `pagePath` | `screenPageViews` |
-| "traffic sources" | `sessionDefaultChannelGroup` | `sessions` |
-| "users by country" | `country` | `totalUsers` |
-| "device breakdown" | `deviceCategory` | `sessions`, `totalUsers` |
-| "conversions" | `eventName` | `conversions`, `eventCount` |
-| "bounce rate" | `pagePath` | `bounceRate`, `sessions` |
-| "revenue" | `pagePath` | `totalRevenue`, `transactions` |
-| "new vs returning" | `newVsReturning` | `sessions`, `totalUsers` |
-| "landing pages" | `landingPage` | `sessions`, `bounceRate` |
-| "daily traffic" | `date` | `sessions`, `totalUsers`, `screenPageViews` |
+| "top pages" | `hostName pagePath` | `sessions totalUsers screenPageViews` |
+| "traffic sources" | `sessionDefaultChannelGroup` | `sessions totalUsers` |
+| "funnel / page flow" | `hostName pagePath` | `sessions totalUsers screenPageViews` |
+| "users by country" | `country` | `totalUsers sessions` |
+| "device breakdown" | `deviceCategory` | `sessions totalUsers bounceRate` |
+| "conversions" | `eventName` | `conversions eventCount` |
+| "landing pages" | `landingPage` | `sessions bounceRate sessionConversionRate` |
+| "daily traffic" | `date` | `sessions totalUsers screenPageViews` |
+| "new vs returning" | `newVsReturning` | `sessions totalUsers engagementRate` |
+| "revenue" | `pagePath` | `totalRevenue transactions` |
 
-**Date ranges** — map to GA4 date strings:
-- "today" → `today` / `today`
-- "yesterday" → `yesterday` / `yesterday`
-- "last 7 days" / "this week" → `7daysAgo` / `today`
-- "last 30 days" / "this month" → `30daysAgo` / `today`
-- "last 90 days" / "this quarter" → `90daysAgo` / `today`
-- Specific dates → `YYYY-MM-DD` format
+Date ranges: `today`, `yesterday`, `7daysAgo`, `30daysAgo`, `90daysAgo`, or `YYYY-MM-DD`.
 
 ---
 
-## Running a Query
+## Step 2 — Generate the PowerShell command
 
-Write the following Python script to a temp file and execute it with the appropriate arguments.
+Build the command with the correct `--property-id`, dimensions, metrics, and dates.
+Present it clearly and ask the user to run it in PowerShell and paste the output back.
 
-**Step 1 — Get the temp directory:**
-- Windows: `$env:TEMP` (typically `C:\Users\{user}\AppData\Local\Temp`)
-- Mac/Linux: `/tmp`
-
-**Step 2 — Write `ga_query.py` to temp:**
-
-```python
-#!/usr/bin/env python3
-import os, sys, json, argparse
-
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument('--property-id', required=True)
-    p.add_argument('--dimensions', nargs='+', default=['date'])
-    p.add_argument('--metrics', nargs='+', default=['sessions'])
-    p.add_argument('--start-date', default='7daysAgo')
-    p.add_argument('--end-date', default='today')
-    p.add_argument('--limit', type=int, default=10)
-    p.add_argument('--format', choices=['table','json','csv'], default='table')
-    args = p.parse_args()
-
-    creds = os.environ.get('GA_CREDENTIALS_PATH')
-    if creds:
-        os.environ['GOOGLE_APPLICATION_CREDENTIALS'] = creds
-
-    try:
-        from google.analytics.data_v1beta import BetaAnalyticsDataClient
-        from google.analytics.data_v1beta.types import RunReportRequest, Dimension, Metric, DateRange
-    except ImportError:
-        print("ERROR: Run: pip install google-analytics-data"); sys.exit(1)
-
-    client = BetaAnalyticsDataClient()
-    request = RunReportRequest(
-        property=f"properties/{args.property_id}",
-        dimensions=[Dimension(name=d) for d in args.dimensions],
-        metrics=[Metric(name=m) for m in args.metrics],
-        date_ranges=[DateRange(start_date=args.start_date, end_date=args.end_date)],
-        limit=args.limit,
-    )
-    resp = client.run_report(request)
-
-    headers = [d.name for d in resp.dimension_headers] + [m.name for m in resp.metric_headers]
-    rows = [[v.value for v in r.dimension_values] + [v.value for v in r.metric_values] for r in resp.rows]
-
-    if args.format == 'json':
-        print(json.dumps([dict(zip(headers, r)) for r in rows], indent=2))
-    elif args.format == 'csv':
-        print(','.join(headers))
-        for r in rows: print(','.join(r))
-    else:
-        if not rows:
-            print("No data returned."); return
-        widths = [max(len(h), max(len(str(r[i])) for r in rows)) for i, h in enumerate(headers)]
-        sep = '+' + '+'.join('-'*(w+2) for w in widths) + '+'
-        def fmt_row(r): return '|' + '|'.join(f' {str(v):<{widths[i]}} ' for i,v in enumerate(r)) + '|'
-        print(sep); print(fmt_row(headers)); print(sep)
-        for r in rows: print(fmt_row(r))
-        print(sep)
-        print(f"\nTotal rows in dataset: {resp.row_count}")
-
-if __name__ == '__main__':
-    main()
-```
-
-**Step 3 — Resolve the property ID from the env var, then run:**
+**Template:**
 
 ```powershell
-# Windows — resolve property ID from env var, then run
-$propId = $env:GA_PROPERTY_ANGELTAROT
+$py = @'
+import os, sys
+from google.analytics.data_v1beta import BetaAnalyticsDataClient
+from google.analytics.data_v1beta.types import RunReportRequest, Dimension, Metric, DateRange
+import argparse
+p=argparse.ArgumentParser()
+p.add_argument('--property-id',required=True); p.add_argument('--dimensions',nargs='+')
+p.add_argument('--metrics',nargs='+'); p.add_argument('--start-date'); p.add_argument('--end-date')
+p.add_argument('--limit',type=int,default=100)
+a=p.parse_args()
+os.environ['GOOGLE_APPLICATION_CREDENTIALS']=os.environ['GA_CREDENTIALS_PATH']
+c=BetaAnalyticsDataClient()
+r=c.run_report(RunReportRequest(property=f"properties/{a.property_id}",
+  dimensions=[Dimension(name=d) for d in a.dimensions],
+  metrics=[Metric(name=m) for m in a.metrics],
+  date_ranges=[DateRange(start_date=a.start_date,end_date=a.end_date)],limit=a.limit))
+h=[d.name for d in r.dimension_headers]+[m.name for m in r.metric_headers]
+print(','.join(h))
+for row in r.rows:
+    print(','.join([v.value for v in row.dimension_values]+[v.value for v in row.metric_values]))
+'@
+$py | Out-File -Encoding utf8 "$env:TEMP\ga_query.py"
 python "$env:TEMP\ga_query.py" `
-  --property-id $propId `
-  --dimensions pagePath `
-  --metrics screenPageViews sessions `
-  --start-date 7daysAgo --end-date today `
-  --limit 10
+  --property-id {PROPERTY_ID} `
+  --dimensions {DIMENSIONS} `
+  --metrics {METRICS} `
+  --start-date {START_DATE} `
+  --end-date {END_DATE} `
+  --limit {LIMIT}
 ```
 
-```bash
-# Mac/Linux
-python /tmp/ga_query.py \
-  --property-id $GA_PROPERTY_ANGELTAROT \
-  --dimensions pagePath \
-  --metrics screenPageViews sessions \
-  --start-date 7daysAgo --end-date today \
-  --limit 10
+Replace `{PROPERTY_ID}`, `{DIMENSIONS}`, `{METRICS}`, `{START_DATE}`, `{END_DATE}`, `{LIMIT}` with the values for the current query.
+
+**Example** — top pages for COD, last 30 days:
+
+```powershell
+$py = @'
+import os, sys
+from google.analytics.data_v1beta import BetaAnalyticsDataClient
+from google.analytics.data_v1beta.types import RunReportRequest, Dimension, Metric, DateRange
+import argparse
+p=argparse.ArgumentParser()
+p.add_argument('--property-id',required=True); p.add_argument('--dimensions',nargs='+')
+p.add_argument('--metrics',nargs='+'); p.add_argument('--start-date'); p.add_argument('--end-date')
+p.add_argument('--limit',type=int,default=100)
+a=p.parse_args()
+os.environ['GOOGLE_APPLICATION_CREDENTIALS']=os.environ['GA_CREDENTIALS_PATH']
+c=BetaAnalyticsDataClient()
+r=c.run_report(RunReportRequest(property=f"properties/{a.property_id}",
+  dimensions=[Dimension(name=d) for d in a.dimensions],
+  metrics=[Metric(name=m) for m in a.metrics],
+  date_ranges=[DateRange(start_date=a.start_date,end_date=a.end_date)],limit=a.limit))
+h=[d.name for d in r.dimension_headers]+[m.name for m in r.metric_headers]
+print(','.join(h))
+for row in r.rows:
+    print(','.join([v.value for v in row.dimension_values]+[v.value for v in row.metric_values]))
+'@
+$py | Out-File -Encoding utf8 "$env:TEMP\ga_query.py"
+python "$env:TEMP\ga_query.py" `
+  --property-id 387196238 `
+  --dimensions hostName pagePath `
+  --metrics sessions totalUsers screenPageViews `
+  --start-date 30daysAgo `
+  --end-date today `
+  --limit 100
 ```
 
-**Step 4 — Interpret results:**
+---
 
-After displaying the table, always include:
-- **Headline number** — the single most relevant figure
-- **Top performer** — call out the #1 row explicitly
-- **Notable pattern** — anything surprising or concentrated
-- **Suggested follow-up** — one natural next question
+## Step 3 — Interpret the CSV output
+
+Once the user pastes the CSV back, parse and present the results clearly:
+
+1. **Headline number** — the single most relevant figure
+2. **Top performer** — call out the #1 row explicitly
+3. **Notable pattern** — traffic concentration, drop-offs, surprises
+4. **Suggested follow-up** — one natural next question
+
+### Formatting
+- `bounceRate` / `engagementRate` → multiply by 100, display as `%`
+- `averageSessionDuration` → convert seconds to `Xm Ys`
+- Large numbers → add comma separators
+- Revenue → 2 decimal places with currency symbol
+
+### Funnel analysis from page data
+When doing funnel analysis with `hostName pagePath` + `sessions`:
+- Sort rows by sessions descending
+- Identify the entry point (highest sessions), intermediate steps, and exit/conversion page
+- Calculate drop-off rate between each adjacent step: `(step_N - step_N+1) / step_N * 100`
+- Flag the biggest drop-off as the primary leak
 
 ---
 
-## Cross-Property Comparison
+## Cross-property comparison
 
-When the user asks to compare properties (e.g. "which of my sites got the most traffic last month?"), run the script once per property using the same dimensions/metrics/date range, then present a combined summary table with one row per property.
-
----
-
-## Error Handling
-
-| Error | Likely cause | Fix |
-|-------|-------------|-----|
-| `PermissionDenied` | Service account lacks access to that property | Grant Viewer role in GA4 Admin → Property Access Management |
-| `NotFound` | Wrong property ID env var value | Check the env var value matches the GA4 Property ID |
-| `ImportError: google.analytics` | Package not installed | `pip install google-analytics-data` |
-| `FileNotFoundError` for credentials | Wrong path in GA_CREDENTIALS_PATH | Verify path to the JSON key file |
+When comparing multiple properties, generate one PowerShell command per property,
+present them sequentially, and ask the user to run each and paste back.
+Summarise results in a combined table once all data is in.
 
 ---
 
-## Important Notes
+## Error guidance
 
-- GA4 property IDs are **numeric only** — the env vars already store just the number
-- Maximum 9 dimensions and 10 metrics per request
-- Date ranges accept: `today`, `yesterday`, `NdaysAgo`, or `YYYY-MM-DD`
-- `bounceRate` and `engagementRate` return 0–1 decimals → multiply by 100 for percentage display
-- `averageSessionDuration` is in seconds → convert to `Xm Ys` for display
-- `totalUsers` = unique users; `sessions` = visits (one user can have multiple sessions)
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `GA_CREDENTIALS_PATH` not found | Env var not set on Windows | Run: `$env:GA_CREDENTIALS_PATH = "C:\Users\morit\.google\ga-credentials.json"` |
+| `PermissionDenied` | Service account lacks access to that property | Add Viewer role in GA4 → Admin → Property Access Management |
+| `ImportError` | Package missing | Run: `pip install google-analytics-data` |
